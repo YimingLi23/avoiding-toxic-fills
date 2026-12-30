@@ -1,0 +1,212 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from datetime import datetime
+import numpy as np
+import pandas as pd
+
+from abides_core.utils import get_wake_time, str_to_ns
+from abides_markets.agents import ExchangeAgent, NoiseAgent, ValueAgent, MomentumAgent
+from abides_markets.models import OrderSizeModel
+from abides_markets.oracles import SparseMeanRevertingOracle
+from abides_markets.utils import generate_latency_model
+
+from src.agents.baseline_market_maker import BaselineMarketMaker
+
+
+def build_config(
+    seed=int(datetime.now().timestamp() * 1_000_000) % (2**32 - 1),
+    date="20210205",
+    end_time="10:00:00",
+    stdout_log_level="INFO",
+    ticker="ABM",
+    starting_cash=10_000_000,
+    log_orders=True,
+    # Exchange
+    book_logging=True,
+    book_log_depth=10,
+    stream_history_length=500,
+    exchange_log_orders=None,
+    # Noise agents
+    num_noise_agents=1000,
+    # Value agents
+    num_value_agents=102,
+    r_bar=100_000,
+    kappa=1.67e-15,
+    lambda_a=5.7e-12,
+    kappa_oracle=1.67e-16,
+    sigma_s=0,
+    fund_vol=5e-5,
+    megashock_lambda_a=2.77778e-18,
+    megashock_mean=1000,
+    megashock_var=50_000,
+    # Our baseline market maker
+    mm_half_spread=10,
+    mm_order_size=100,
+    mm_wake_up_freq="1S",
+    mm_inventory_limit=1000,
+    mm_cancel_limit_delay=50,
+    # Momentum agents
+    num_momentum_agents=12,
+):
+    np.random.seed(seed)
+
+    ORDER_SIZE_MODEL = OrderSizeModel()
+    SIGMA_N = r_bar / 100
+    mm_wake_up_freq_ns = str_to_ns(mm_wake_up_freq)
+
+    DATE = int(pd.to_datetime(date).to_datetime64())
+    MKT_OPEN = DATE + str_to_ns("09:30:00")
+    MKT_CLOSE = DATE + str_to_ns(end_time)
+    NOISE_MKT_OPEN = MKT_OPEN - str_to_ns("00:30:00")
+    NOISE_MKT_CLOSE = DATE + str_to_ns("16:00:00")
+
+    symbols = {
+        ticker: {
+            "r_bar": r_bar,
+            "kappa": kappa_oracle,
+            "sigma_s": sigma_s,
+            "fund_vol": fund_vol,
+            "megashock_lambda_a": megashock_lambda_a,
+            "megashock_mean": megashock_mean,
+            "megashock_var": megashock_var,
+            "random_state": np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32)
+            ),
+        }
+    }
+
+    oracle = SparseMeanRevertingOracle(MKT_OPEN, NOISE_MKT_CLOSE, symbols)
+
+    agent_count, agents, agent_types = 0, [], []
+
+    # 1. Exchange
+    agents.append(
+        ExchangeAgent(
+            id=0,
+            name="EXCHANGE_AGENT",
+            type="ExchangeAgent",
+            mkt_open=MKT_OPEN,
+            mkt_close=MKT_CLOSE,
+            symbols=[ticker],
+            book_logging=book_logging,
+            book_log_depth=book_log_depth,
+            log_orders=exchange_log_orders,
+            pipeline_delay=0,
+            computation_delay=0,
+            stream_history=stream_history_length,
+            random_state=np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+            ),
+        )
+    )
+    agent_types.extend("ExchangeAgent")
+    agent_count += 1
+
+    # 2. Noise agents
+    agents.extend([
+        NoiseAgent(
+            id=j,
+            name=f"NoiseAgent {j}",
+            type="NoiseAgent",
+            symbol=ticker,
+            starting_cash=starting_cash,
+            wakeup_time=get_wake_time(NOISE_MKT_OPEN, NOISE_MKT_CLOSE),
+            log_orders=log_orders,
+            order_size_model=ORDER_SIZE_MODEL,
+            random_state=np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+            ),
+        )
+        for j in range(agent_count, agent_count + num_noise_agents)
+    ])
+    agent_count += num_noise_agents
+    agent_types.extend(["NoiseAgent"])
+
+    # 3. Value agents
+    agents.extend([
+        ValueAgent(
+            id=j,
+            name=f"Value Agent {j}",
+            type="ValueAgent",
+            symbol=ticker,
+            starting_cash=starting_cash,
+            sigma_n=SIGMA_N,
+            r_bar=r_bar,
+            kappa=kappa,
+            lambda_a=lambda_a,
+            log_orders=log_orders,
+            order_size_model=ORDER_SIZE_MODEL,
+            random_state=np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+            ),
+        )
+        for j in range(agent_count, agent_count + num_value_agents)
+    ])
+    agent_count += num_value_agents
+    agent_types.extend(["ValueAgent"])
+
+    # 4. Our baseline market maker
+    agents.append(
+        BaselineMarketMaker(
+            id=agent_count,
+            name="BASELINE_MM",
+            type="BaselineMarketMaker",
+            symbol=ticker,
+            starting_cash=starting_cash,
+            half_spread=mm_half_spread,
+            order_size=mm_order_size,
+            wake_up_freq=mm_wake_up_freq_ns,
+            inventory_limit=mm_inventory_limit,
+            cancel_limit_delay=mm_cancel_limit_delay,
+            log_orders=log_orders,
+            random_state=np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+            ),
+        )
+    )
+    agent_count += 1
+    agent_types.extend(["BaselineMarketMaker"])
+
+    # 5. Momentum agents
+    agents.extend([
+        MomentumAgent(
+            id=j,
+            name=f"MOMENTUM_AGENT_{j}",
+            type="MomentumAgent",
+            symbol=ticker,
+            starting_cash=starting_cash,
+            min_size=1,
+            max_size=10,
+            wake_up_freq=str_to_ns("37s"),
+            poisson_arrival=True,
+            log_orders=log_orders,
+            order_size_model=ORDER_SIZE_MODEL,
+            random_state=np.random.RandomState(
+                seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+            ),
+        )
+        for j in range(agent_count, agent_count + num_momentum_agents)
+    ])
+    agent_count += num_momentum_agents
+    agent_types.extend("MomentumAgent")
+
+    random_state_kernel = np.random.RandomState(
+        seed=np.random.randint(low=0, high=2**32, dtype="uint64")
+    )
+
+    latency_model = generate_latency_model(agent_count)
+
+    return {
+        "seed": seed,
+        "start_time": DATE,
+        "stop_time": MKT_CLOSE + str_to_ns("1s"),
+        "agents": agents,
+        "agent_latency_model": latency_model,
+        "default_computation_delay": 50,
+        "custom_properties": {"oracle": oracle},
+        "random_state_kernel": random_state_kernel,
+        "stdout_log_level": stdout_log_level,
+    }

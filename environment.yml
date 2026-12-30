@@ -1,0 +1,15 @@
+name: abides
+channels:
+  - defaults
+dependencies:
+  - python=3.9
+  - pip:
+    - coloredlogs==15.0.1
+    - joblib==1.5.3
+    - numpy==2.0.2
+    - pandas==2.3.3
+    - scikit-learn==1.6.1
+    - scipy==1.13.1
+# ABIDES packages (abides-core, abides-markets, abides-gym) must be installed
+# manually from https://github.com/jpmorganchase/abides-jpmc-public
+# See README for installation instructions and required patch.

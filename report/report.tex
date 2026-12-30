@@ -1,0 +1,348 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{parskip}
+
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+
+\title{\textbf{Avoiding Toxic Fills:\\
+Order-Flow-Aware Market Making in ABIDES}}
+\author{Li Yiming}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Market makers earn the bid-ask spread from uninformed traders but lose to
+informed traders who know the price is about to move---a phenomenon known as
+adverse selection. This project asks whether a market maker can use publicly
+observable order flow to anticipate short-horizon price moves and reduce these
+losses. Three strategies are implemented in ABIDES, a discrete-event equity
+market simulator: a symmetric baseline, an inventory-aware variant, and an
+information-aware variant that incorporates a ridge regression price forecast.
+Experiments span three informed-participation regimes (2.4\%, 9.2\%, and
+19.8\% of order flow), with the highest regime reserved as a held-out
+evaluation. In the medium-informed regime, the information-aware strategy
+significantly outperforms the inventory-only strategy
+($+\$32.83$/day, $p = 0.047$) while also carrying less inventory. Under heavy
+adverse selection, both smart strategies survive while the symmetric baseline,
+carrying 25$\times$ more inventory, deteriorates sharply.
+\end{abstract}
+
+\section{Introduction}
+
+A market maker provides liquidity by continuously quoting a bid price at which
+it will buy and an ask price at which it will sell. Its gross revenue comes
+from the spread: when a buyer pays the ask and a seller receives the bid, the
+market maker pockets the difference. Not all counterparties are alike, however.
+\textit{Uninformed} (noise) traders submit orders for exogenous reasons
+unrelated to future prices, while \textit{informed} traders trade because they
+know the fundamental value is about to deviate from the current price. When an
+informed trader buys, it is because the price is about to rise; the market
+maker has just sold cheaply to someone with an edge. This is called a toxic
+fill.
+
+The natural response to adverse selection is to adjust quotes in real time:
+raise the ask when you expect the price to rise, lower the bid when you expect
+it to fall. This paper tests whether a simple linear model trained on
+observable order flow can generate that signal, and whether acting on it
+reduces losses in simulation. We evaluate the claim across three regimes of
+informed participation, holding out the most adversarial regime from all
+design decisions to ensure a clean out-of-sample test.
+
+\section{Background}
+
+The classic decomposition of the bid-ask spread distinguishes an inventory
+component, which compensates the market maker for holding an unwanted
+position, and an information component, which compensates it for trading
+against better-informed counterparties \cite{glosten1985}. A rational market
+maker facing a mix of informed and uninformed traders widens the spread as the
+informed fraction rises. The information-aware strategy studied here takes a
+different approach: rather than widening the spread uniformly, it shifts the
+\textit{center} of the quote. If the price is predicted to rise, both the bid
+and ask shift up, making the agent less willing to sell and more willing to
+buy. This targets the direction of the informed trader's edge.
+
+Order flow imbalance (OFI) is the primary input to the forecast. It measures
+directional pressure in recent transactions:
+\begin{equation}
+    \text{OFI}_t = \frac{V^{\text{buy}}_t - V^{\text{sell}}_t}
+                        {V^{\text{buy}}_t + V^{\text{sell}}_t}
+\end{equation}
+where $V^{\text{buy}}_t$ and $V^{\text{sell}}_t$ are buy and sell transacted
+volumes over a lookback window. A positive OFI indicates excess buying
+pressure, which tends to precede upward price moves in the short term
+\cite{cont2014}. OFI is publicly observable from the transaction record and
+requires no privileged information.
+
+\section{Three Strategies}
+
+All agents share the same quoting structure. At each wakeup the agent cancels
+all resting orders, queries the current spread, and places a new limit bid and
+ask symmetric around a center price $c_t$:
+\begin{equation}
+    b_t = c_t - h, \qquad a_t = c_t + h
+\end{equation}
+where $h = 10$ ticks is a fixed half-spread. The strategies differ only in
+how $c_t$ is determined.
+
+\subsection{Baseline}
+
+\begin{equation}
+    c_t = m_t
+\end{equation}
+
+The center equals the observed midpoint. Both $\alpha$ and $\gamma$ are zero.
+This agent quotes symmetrically, ignoring inventory and order flow. It serves
+as the benchmark.
+
+\subsection{InventoryAware}
+
+\begin{equation}
+    c_t = m_t - \gamma\, q_t
+\end{equation}
+
+where $q_t$ is the agent's current inventory (positive when long) and
+$\gamma = 0.1$. When the agent is long, the center moves down, lowering both
+quotes and attracting sellers. This isolates the value of inventory management
+from the value of price forecasting.
+
+\subsection{InformationAware}
+
+\begin{equation}
+    c_t = m_t + \alpha\, \hat{\Delta m}_{t,H} - \gamma\, q_t
+\end{equation}
+
+where $\hat{\Delta m}_{t,H}$ is the predicted midpoint change over the next
+$H$ periods, $\alpha = 1.0$ is the forecast weight, and $\gamma = 0.1$. When
+the forecast predicts a price rise, the center shifts up: the agent charges
+more to sell and bids less aggressively to buy, reducing the probability of a
+toxic fill in the upward direction.
+
+\section{Forecasting Model}
+
+\subsection{Features}
+
+Four features are computed from exchange data observable without privileged
+access:
+
+\begin{itemize}
+    \item \textbf{OFI}: order flow imbalance as in Equation~(1), computed
+    over the previous wakeup interval.
+    \item \textbf{Signed volume}: net signed transacted volume over the
+    lookback window, capturing the magnitude of directional flow.
+    \item \textbf{Midpoint return}: log return of the midpoint since the
+    previous wakeup, capturing short-term momentum.
+    \item \textbf{Realized volatility}: rolling standard deviation of recent
+    midpoint returns, capturing market uncertainty.
+\end{itemize}
+
+\subsection{Label and Causality}
+
+The prediction target is $\Delta m_{t,H} = m_{t+H} - m_t$, the midpoint
+change $H$ steps ahead. Features are computed strictly from information
+available at time $t$; labels are computed from future prices. This causality
+constraint is enforced at the data construction stage.
+
+\subsection{Training}
+
+A ridge regression model is trained on 17,318 observations collected from
+10 simulations of the medium-informed regime (seeds 0--9). Features are
+standardized with a fitted \texttt{StandardScaler}. The regularization
+parameter is selected by cross-validation (\texttt{RidgeCV}); the selected
+value is $\lambda = 1000$.
+
+Validation $R^2 = 0.005$ and RMSE $= 3.012$ versus a naive baseline of
+$3.020$. The signal is weak, as expected for a 1-second prediction horizon in
+a noisy market. The model is frozen after training and never updated during
+evaluation.
+
+\section{Experiment Design}
+
+\subsection{Simulator}
+
+All experiments use ABIDES \cite{byrd2020}, a discrete-event equity market
+simulator developed at J.P.\ Morgan. Each simulation runs a single trading
+session (09:30--10:00) with one exchange agent, 1,000 noise agents, 12
+momentum agents, and one market maker. The number of value agents varies by
+regime.
+
+\subsection{Informed-Participation Regimes}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\toprule
+Regime & Value agents & Total traders & Informed fraction \\
+\midrule
+Low    & 25  & 1,037 & 2.4\%  \\
+Medium & 102 & 1,114 & 9.2\%  \\
+High   & 250 & 1,262 & 19.8\% \\
+\bottomrule
+\end{tabular}
+\caption{Informed-participation regimes. Total traders excludes the exchange
+agent and the market maker itself.}
+\end{table}
+
+\subsection{Seed Allocation}
+
+Seeds 0--9 were used exclusively for training data collection. Seeds 10--19
+(10 seeds) are clean development seeds for the low and medium regime
+evaluations. Seeds 20--39 (20 seeds) are the held-out evaluation used for the
+high regime. No model or strategy parameters were adjusted after observing
+holdout results.
+
+\section{Results}
+
+Table~2 reports mean net P\&L and mean absolute inventory per simulated day.
+Net P\&L is computed as ending cash plus mark-to-market inventory value minus
+starting capital of \$100{,}000. Standard errors are $\hat{\sigma}/\sqrt{n}$.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Regime & Strategy & Mean P\&L & SE & Mean $|$Inv$|$ & $n$ \\
+\midrule
+Low (2.4\%)
+  & Baseline         & $+\$94.80$  & 83.40  & 541.7 & 10 \\
+  & InventoryAware   & $-\$166.56$ & 108.35 & 61.8  & 10 \\
+  & InformationAware & $-\$15.04$  & 23.91  & 44.7  & 10 \\
+\midrule
+Medium (9.2\%)
+  & Baseline         & $+\$126.83$ & 44.62 & 294.7 & 10 \\
+  & InventoryAware   & $-\$23.37$  & 14.93 & 29.4  & 10 \\
+  & InformationAware & $+\$9.46$   & 7.44  & 26.6  & 10 \\
+\midrule
+High (19.8\%, holdout)
+  & Baseline         & $-\$41.92$  & 67.38 & 528.6 & 20 \\
+  & InventoryAware   & $-\$12.13$  & 8.43  & 18.3  & 20 \\
+  & InformationAware & $-\$17.09$  & 8.05  & 20.9  & 20 \\
+\bottomrule
+\end{tabular}
+\caption{Results across regimes and strategies. Inv denotes absolute
+inventory in shares at end of session.}
+\end{table}
+
+\subsection{Finding 1: Statistically significant improvement in the medium
+regime}
+
+A paired t-test across seeds---pairing on seed to control for market-path
+variation---shows InformationAware outperforms InventoryAware by
+$+\$32.83$/day in the medium regime ($t = 2.305$, $p = 0.047$).
+InformationAware also carries less inventory (26.6 vs.\ 29.4 shares).
+The forecast reduces adverse selection rather than merely managing its
+consequences after the fact.
+
+In the low regime the direction is consistent ($+\$151.52$ in favour of
+InformationAware) but does not reach significance ($p = 0.20$) with $n = 10$
+seeds. This is a power limitation; extending to 40 seeds would likely resolve
+it.
+
+\subsection{Finding 2: InformationAware is the most stable strategy in every
+regime}
+
+InformationAware achieves the lowest standard deviation in every regime
+(\$23.91, \$7.44, \$8.05). Baseline standard deviations are \$83.40,
+\$44.62, and \$67.38---three to ten times larger. Stability matters for a
+market maker: a strategy that earns \$10 per day reliably is preferable to
+one averaging the same but occasionally losing \$500.
+
+\subsection{Finding 3: Both smart strategies survive the holdout; the baseline
+does not}
+
+In the held-out high-informed regime, InformationAware and InventoryAware are
+statistically indistinguishable ($p = 0.57$), each carrying approximately 20
+shares of inventory. The baseline carries 529 shares, loses \$41.92 on
+average, and has a standard deviation of \$301.32. Under heavy adverse
+selection, inventory management is the binding constraint; the forecast adds
+no marginal value over it. But the need for inventory management is confirmed
+emphatically.
+
+\section{Discussion}
+
+The forecast's value is regime-dependent. In a market where most participants
+trade for exogenous reasons, the OFI signal discriminates between informed and
+uninformed order flow, and acting on it reduces toxic fills before they occur.
+As the informed fraction approaches 20\%, OFI becomes persistently
+directional---every wakeup looks like elevated buy or sell pressure---and the
+signal loses its discriminative power. At that point the market maker can only
+limit damage by keeping inventory small, which InventoryAware does equally
+well.
+
+The baseline's apparent profitability in low and medium regimes warrants
+caution. The 95\% confidence interval for baseline P\&L crosses zero in the
+low regime, and the strategy collapses to a loss in the holdout. Its higher
+average P\&L in development conditions reflects compensation for carrying
+hundreds of shares of inventory risk, not a superior quoting strategy. It is
+a risk-seeking benchmark, not a competitor.
+
+\section{Conclusion}
+
+A linear model trained on order flow imbalance, signed volume, midpoint
+return, and realized volatility produces a statistically significant
+improvement in market-maker P\&L relative to inventory-only management, in
+the regime for which it was trained ($p = 0.047$). The improvement is
+accompanied by lower inventory and lower P\&L variance, suggesting the
+forecast captures genuine signal about informed flow rather than simulation
+artefacts. The result does not hold under the most extreme informed
+participation tested (19.8\%), where basic inventory management is as
+effective. This is an honest finding: the value of soft information is highest
+when the market is competitive but not overwhelmed.
+
+\section{Limitations and Future Work}
+
+\begin{itemize}
+    \item \textbf{Short session window.} Each simulation covers 30 minutes of
+    trading. A full day would increase fills per seed and reduce standard
+    errors, likely resolving the underpowered low-regime result.
+
+    \item \textbf{Frozen model.} The ridge regression is trained once and not
+    updated. An online learning approach could adapt the forecast to intraday
+    regime changes.
+
+    \item \textbf{Latency not varied.} All agents operate at zero latency.
+    Realistic network delays would degrade the forecast signal and constitute
+    a natural robustness check.
+
+    \item \textbf{Fill-level markout analysis.} End-of-day P\&L is a coarse
+    metric. Computing per-fill markouts---the midpoint change in the $H$
+    periods after each fill---would measure adverse selection at the trade
+    level.
+
+    \item \textbf{Model complexity.} Ridge regression is intentionally simple.
+    A gradient boosting model or recurrent architecture over the order flow
+    sequence could capture non-linear patterns the linear model misses.
+\end{itemize}
+
+\begin{thebibliography}{9}
+
+\bibitem{glosten1985}
+Glosten, L.~R. and Milgrom, P.~R. (1985).
+Bid, ask and transaction prices in a specialist market with heterogeneously
+informed traders.
+\textit{Journal of Financial Economics}, 14(1), 71--100.
+
+\bibitem{cont2014}
+Cont, R., Kukanov, A., and Stoikov, S. (2014).
+The price impact of order book events.
+\textit{Journal of Financial Econometrics}, 12(1), 47--88.
+
+\bibitem{byrd2020}
+Byrd, D., Hybinette, M., and Balch, T.~H. (2020).
+ABIDES: Towards high-fidelity market simulation for AI research.
+\textit{Proceedings of the 2020 ACM SIGSIM Conference on Principles of
+Advanced Discrete Simulation}.
+
+\end{thebibliography}
+
+\end{document}
